@@ -65,8 +65,8 @@ int uthread_run(uthread_t *thread) {
     }
      //при завершении функции потока переходим в мейн, сохраняю состояние мейн потока и перехожу в контекст пользовательского потока
     if (swapcontext(&thread->main_context, &thread->context) == -1) {
-    return -1;
-}
+        return -1;
+    }
 
     free(thread->stack);
     thread->stack = NULL;
