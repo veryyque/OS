@@ -4,8 +4,10 @@
 #include <string.h>
 #include <strings.h>
 #include <stdio.h>
-
+#include <stdint.h>
 #include "cache.h"
+
+#define CACHE_LIMIT (100 * 1024 * 1024)
 
 typedef struct block {
     struct block *next;
@@ -26,13 +28,16 @@ typedef struct entry {
 } entry_t;
 
 static entry_t *cache = NULL;
+static size_t cache_size = 0;
 static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER; //глобальная иниц мьютекса
 
 static void free_entry(entry_t *entry) {
     block_t *block = entry->first;
     while (block) {
         block_t *next = block->next;
+        size_t block_size = sizeof(*block) + block->size;
         free(block);
+        cache_size -= block_size;
         block = next;
     }
     pthread_cond_destroy(&entry->changed);
@@ -40,12 +45,47 @@ static void free_entry(entry_t *entry) {
     free(entry);
 }
 
+//ставлю новые записи в начало и удаляю самые старые
+static int evict_entry(void) {
+    entry_t **oldest = NULL;
+    for (entry_t **link = &cache; *link; link = &(*link)->next) {
+        if ((*link)->done && (*link)->readers == 0)
+            oldest = link;
+    }
+
+    if (!oldest)
+        return 0;
+
+    entry_t *entry = *oldest;
+    *oldest = entry->next;
+    free_entry(entry);
+    return 1;
+}
+
 static size_t save_block(entry_t *entry, const char *data, size_t size, int status_line) {
-    if (size == 0)
+    block_t *block;
+    if (size == 0 || size > CACHE_LIMIT - sizeof(*block))
         return 0;
-    block_t *block = malloc(sizeof(*block) + size);
-    if (!block)
+    size_t block_size = sizeof(*block) + size;
+
+    pthread_mutex_lock(&mutex);
+    while (block_size > CACHE_LIMIT - cache_size) {
+        if (!evict_entry()) {
+            pthread_mutex_unlock(&mutex);
+            return 0;
+        }
+    }
+    //резерв место в кэше до выделения памяти
+    cache_size += block_size;
+    pthread_mutex_unlock(&mutex);
+
+    block = malloc(block_size);
+    if (!block) {
+        pthread_mutex_lock(&mutex);
+        cache_size -= block_size;
+        pthread_mutex_unlock(&mutex);
         return 0;
+    }
     block->size = size;
     block->next = NULL;
     memcpy(block->data, data, size);

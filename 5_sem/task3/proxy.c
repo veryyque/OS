@@ -76,7 +76,6 @@ static void *client_thread(void *arg) {
 }
 
 int main(void) {
-    setvbuf(stdout, NULL, _IOLBF, 0); // flush each log line when stdout is a pipe
     signal(SIGPIPE, SIG_IGN); //игнорирую ошибку разрыва сокета
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK)
         return 1;
