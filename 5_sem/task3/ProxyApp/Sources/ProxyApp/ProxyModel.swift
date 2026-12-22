@@ -55,13 +55,19 @@ final class ProxyModel: ObservableObject {
             return
         }
         do {
-            proxy = try ChildProcess(binary, [], in: folder, onChunk: { [weak self] data in
+            proxy = try ChildProcess(binary, [], in: folder, terminalOutput: true, onChunk: { [weak self] data in
                 self?.readProxyOutput(data)
             }, onExit: { [weak self] code in
                 self?.proxyExited(code)
             })
             active = true
             status = "Прокси запускается…"
+            let launchedProxy = proxy
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+                guard let self, self.proxy === launchedProxy, self.canStop, !self.ready else { return }
+                self.error = "Прокси не подтвердил запуск за 5 секунд. Проверь вкладку «Логи прокси»."
+                self.stop()
+            }
         } catch {
             self.error = "Ошибка запуска proxy: \(error.localizedDescription)"
         }

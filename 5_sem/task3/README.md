@@ -15,6 +15,7 @@ make
 В другом терминале: 
 ```bash 
 curl -v --http1.0 --noproxy "" -x http://127.0.0.1:80 http://example.com/
+curl --http1.0 --noproxy "" -x http://127.0.0.1:80 -o /dev/null http://releases.ubuntu.com/22.04/ubuntu-22.04.5-live-server-amd64.iso
 ```
 
 Для проверки работы кэша дважды запустить команду curl - обратить внимание на логи CASH HIT / CASH MISS
@@ -25,4 +26,21 @@ cd "$HOME/Desktop/OPERATION_SYST/5_sem/task3"
 make
 cd ProxyApp
 swift run ProxyApp
+```
+
+Запуск 500 клиентов одновременно с терминала
+```
+for i in {1..500}; do
+    curl --http1.0 --noproxy "" -x http://127.0.0.1:80 \
+        -sS -o /dev/null \
+        http://releases.ubuntu.com/22.04/ubuntu-22.04.5-live-server-amd64.iso &
+done
+wait
+```
+
+```
+curl --http1.0 --noproxy "" \
+    -x http://127.0.0.1:80 \
+    -o /dev/null \
+    http://releases.ubuntu.com/22.04/ubuntu-22.04.5-live-server-amd64.iso
 ```

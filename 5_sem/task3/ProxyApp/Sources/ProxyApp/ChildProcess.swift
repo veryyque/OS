@@ -1,8 +1,7 @@
 import Darwin
 import Foundation
 
-// A single pipe preserves the order of stdout and stderr. Its reader runs
-// alongside the child, and completion waits for both EOF and process exit.
+// The output reader runs alongside the child; completion waits for both EOF and exit.
 final class ChildProcess {
     private let process = Process()
 
@@ -10,16 +9,43 @@ final class ChildProcess {
         _ executable: String,
         _ arguments: [String],
         in directory: URL,
+        terminalOutput: Bool = false,
         onChunk: @escaping (Data) -> Void,
         onExit: @escaping (Int32) -> Void
     ) throws {
-        let pipe = Pipe()
+        let reader: FileHandle
+        let writer: FileHandle
+        if terminalOutput {
+            // A terminal makes C stdout line-buffered, including after rebuilding proxy.c.
+            var master: Int32 = -1
+            var slave: Int32 = -1
+            guard openpty(&master, &slave, nil, nil, nil) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            reader = FileHandle(fileDescriptor: master, closeOnDealloc: true)
+            writer = FileHandle(fileDescriptor: slave, closeOnDealloc: true)
+
+            var settings = termios()
+            guard tcgetattr(slave, &settings) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            cfmakeraw(&settings)
+            guard tcsetattr(slave, TCSANOW, &settings) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            process.standardOutput = writer
+            process.standardError = writer
+        } else {
+            let pipe = Pipe()
+            reader = pipe.fileHandleForReading
+            writer = pipe.fileHandleForWriting
+            process.standardOutput = pipe
+            process.standardError = pipe
+        }
         let group = DispatchGroup()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
         process.currentDirectoryURL = directory
-        process.standardOutput = pipe
-        process.standardError = pipe
         process.standardInput = FileHandle.nullDevice
 
         group.enter()
@@ -31,18 +57,21 @@ final class ChildProcess {
             group.leave()
             throw error
         }
-        pipe.fileHandleForWriting.closeFile()
+        writer.closeFile()
 
         group.enter()
         DispatchQueue.global(qos: .utility).async {
-            let reader = pipe.fileHandleForReading
             defer {
                 reader.closeFile()
                 group.leave()
             }
+            var buffer = [UInt8](repeating: 0, count: 4096)
             while true {
-                let data = reader.availableData
-                if data.isEmpty { break }
+                let count = Darwin.read(reader.fileDescriptor, &buffer, buffer.count)
+                if count < 0 && errno == EINTR { continue }
+                // The pseudoterminal may return EIO when the child closes it.
+                if count <= 0 { break }
+                let data = Data(buffer.prefix(count))
                 DispatchQueue.main.async { onChunk(data) }
             }
         }

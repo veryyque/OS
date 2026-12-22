@@ -7,7 +7,7 @@
 #include <stdint.h>
 #include "cache.h"
 
-#define CACHE_LIMIT (100 * 1024 * 1024)
+#define CACHE_LIMIT (5LU * 1024 * 1024 * 1024)
 
 typedef struct block {
     struct block *next;
@@ -23,34 +23,43 @@ typedef struct entry {
     int failed; //загрузка успешно/нет закончилась
     int readers;
     int in_headers;  //используется только потоком загрузки!! - нужно сохранять заголовки/нет
+    pthread_mutex_t mutex; //защита конкретной записи
     pthread_cond_t changed;
     struct entry *next;
 } entry_t;
 
 static entry_t *cache = NULL;
 static size_t cache_size = 0;
-static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER; //глобальная иниц мьютекса
+static pthread_mutex_t size_mutex = PTHREAD_MUTEX_INITIALIZER; //защита только cache_size
+static pthread_rwlock_t cache_lock = PTHREAD_RWLOCK_INITIALIZER; //защита списка записей
 
 static void free_entry(entry_t *entry) {
+    size_t freed = 0;
     block_t *block = entry->first;
     while (block) {
         block_t *next = block->next;
         size_t block_size = sizeof(*block) + block->size;
         free(block);
-        cache_size -= block_size;
+        freed += block_size;
         block = next;
     }
+    pthread_mutex_lock(&size_mutex);
+    cache_size -= freed;
+    pthread_mutex_unlock(&size_mutex);
     pthread_cond_destroy(&entry->changed);
+    pthread_mutex_destroy(&entry->mutex);
     free(entry->url);
     free(entry);
 }
 
-//ставлю новые записи в начало и удаляю самые старые
 static int evict_entry(void) {
     entry_t **oldest = NULL;
     for (entry_t **link = &cache; *link; link = &(*link)->next) {
-        if ((*link)->done && (*link)->readers == 0)
+        entry_t *entry = *link;
+        pthread_mutex_lock(&entry->mutex);
+        if (entry->done && entry->readers == 0)
             oldest = link;
+        pthread_mutex_unlock(&entry->mutex);
     }
 
     if (!oldest)
@@ -68,22 +77,29 @@ static size_t save_block(entry_t *entry, const char *data, size_t size, int stat
         return 0;
     size_t block_size = sizeof(*block) + size;
 
-    pthread_mutex_lock(&mutex);
-    while (block_size > CACHE_LIMIT - cache_size) {
-        if (!evict_entry()) {
-            pthread_mutex_unlock(&mutex);
-            return 0;
+    pthread_mutex_lock(&size_mutex);
+    if (block_size > CACHE_LIMIT - cache_size) {
+        pthread_mutex_unlock(&size_mutex);
+        pthread_rwlock_wrlock(&cache_lock);
+        pthread_mutex_lock(&size_mutex);
+        while (block_size > CACHE_LIMIT - cache_size) {
+            pthread_mutex_unlock(&size_mutex);
+            if (!evict_entry()) {
+                pthread_rwlock_unlock(&cache_lock);
+                return 0;
+            }
+            pthread_mutex_lock(&size_mutex);
         }
+        pthread_rwlock_unlock(&cache_lock);
     }
-    //резерв место в кэше до выделения памяти
     cache_size += block_size;
-    pthread_mutex_unlock(&mutex);
+    pthread_mutex_unlock(&size_mutex);
 
     block = malloc(block_size);
     if (!block) {
-        pthread_mutex_lock(&mutex);
+        pthread_mutex_lock(&size_mutex);
         cache_size -= block_size;
-        pthread_mutex_unlock(&mutex);
+        pthread_mutex_unlock(&size_mutex);
         return 0;
     }
     block->size = size;
@@ -92,14 +108,14 @@ static size_t save_block(entry_t *entry, const char *data, size_t size, int stat
     if (status_line)
         memcpy(block->data, "HTTP/1.0", 8);
 
-    pthread_mutex_lock(&mutex);
+    pthread_mutex_lock(&entry->mutex);
     if (entry->last)
         entry->last->next = block;
     else
         entry->first = block;
     entry->last = block;
     pthread_cond_broadcast(&entry->changed);
-    pthread_mutex_unlock(&mutex);
+    pthread_mutex_unlock(&entry->mutex);
     return size;
 }
 
@@ -140,68 +156,105 @@ static void *download(void *arg) {
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, save_body);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, entry);
         result = curl_easy_perform(curl); 
+        if (result != CURLE_OK) {
+            fprintf(stderr, "Download error: %s (code %d)\n", curl_easy_strerror(result), result);
+        }
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
         curl_easy_cleanup(curl);
     }
 
-    pthread_mutex_lock(&mutex);
+    int failed = result != CURLE_OK || status != 200;
+    if (failed)
+        pthread_rwlock_wrlock(&cache_lock);
+
+    pthread_mutex_lock(&entry->mutex);
     entry->done = 1;
-    entry->failed = result != CURLE_OK || status != 200;
-    if (entry->failed) {
-        //удаляю запись из списка если ошибка загрузки
+    entry->failed = failed;
+    if (failed) {
         entry_t **link = &cache;
         while (*link != entry)
             link = &(*link)->next;
         *link = entry->next;
     }
-    pthread_cond_broadcast(&entry->changed); //уведомление клиентов о завершении загрузки
-    if (entry->failed && entry->readers == 0)
+    pthread_cond_broadcast(&entry->changed);
+    int remove = failed && entry->readers == 0;
+    pthread_mutex_unlock(&entry->mutex);
+
+    if (remove)
         free_entry(entry);
-    pthread_mutex_unlock(&mutex);
+    if (failed)
+        pthread_rwlock_unlock(&cache_lock);
     return NULL;
 }
 
-//вызывается под мьютексом: два клиента не запустят две загрузки одного URL
 static entry_t *get_entry(const char *url) {
-    for (entry_t *entry = cache; entry; entry = entry->next) {
-        if (strcmp(entry->url, url) == 0) {
-            printf("CACHE HIT: %s\n", url);
-            return entry;
+    pthread_rwlock_rdlock(&cache_lock);
+    entry_t *entry;
+    for (entry = cache; entry; entry = entry->next) {
+        if (strcmp(entry->url, url) == 0)
+            break;
+    }
+    if (!entry) {
+        pthread_rwlock_unlock(&cache_lock);
+        pthread_rwlock_wrlock(&cache_lock);
+        for (entry = cache; entry; entry = entry->next) {
+            if (strcmp(entry->url, url) == 0)
+                break;
         }
     }
 
-    printf("CACHE MISS: %s\n", url);
+    if (entry) {
+        pthread_mutex_lock(&entry->mutex);
+        entry->readers++;
+        pthread_mutex_unlock(&entry->mutex);
+        pthread_rwlock_unlock(&cache_lock);
+        printf("CACHE HIT: %s\n", url);
+        return entry;
+    }
 
-    entry_t *entry = calloc(1, sizeof(*entry));
-    if (!entry)
-        return NULL;
-    entry->url = strdup(url);
-    if (!entry->url || pthread_cond_init(&entry->changed, NULL) != 0) {
-        free(entry->url);
-        free(entry);
+    printf("CACHE MISS: %s\n", url);
+    entry = calloc(1, sizeof(*entry));
+    if (!entry) {
+        pthread_rwlock_unlock(&cache_lock);
         return NULL;
     }
+    entry->url = strdup(url);
+    if (!entry->url || pthread_mutex_init(&entry->mutex, NULL) != 0) {
+        free(entry->url);
+        free(entry);
+        pthread_rwlock_unlock(&cache_lock);
+        return NULL;
+    }
+    if (pthread_cond_init(&entry->changed, NULL) != 0) {
+        pthread_mutex_destroy(&entry->mutex);
+        free(entry->url);
+        free(entry);
+        pthread_rwlock_unlock(&cache_lock);
+        return NULL;
+    }
+    entry->readers = 1;
+    entry->next = cache;
+    cache = entry;
     pthread_t thread;
-    if (pthread_create(&thread, NULL, download, entry) != 0) { //создание потока записи
+    if (pthread_create(&thread, NULL, download, entry) != 0) {
+        cache = entry->next;
         free_entry(entry);
+        pthread_rwlock_unlock(&cache_lock);
         return NULL;
     }
     pthread_detach(thread);
-    entry->next = cache; //добавляю новую запись в начало кэша
-    cache = entry;
+    pthread_rwlock_unlock(&cache_lock);
     return entry;
 }
 
 void serve_url(int client, const char *url) {
-    pthread_mutex_lock(&mutex);
     entry_t *entry = get_entry(url);
     if (!entry) {
-        pthread_mutex_unlock(&mutex);
         const char *reply = "HTTP/1.0 503 Service Unavailable\r\n\r\n";
         send_all(client, reply, strlen(reply));
         return;
     }
-    entry->readers++;
+    pthread_mutex_lock(&entry->mutex);
     block_t *last_sent = NULL;
     while (1) {
         block_t *block;
@@ -212,22 +265,23 @@ void serve_url(int client, const char *url) {
         if (!block) {
             if (entry->done)
                 break;
-            pthread_cond_wait(&entry->changed, &mutex); //поток в состоянии ожидания пока данные скачиваются
+            pthread_cond_wait(&entry->changed, &entry->mutex); //поток в состоянии ожидания пока данные скачиваются
             continue;
         }
         
-        pthread_mutex_unlock(&mutex); //чтобы другие потоки могли работать с кэшем во время отправки
+        pthread_mutex_unlock(&entry->mutex); //чтобы другие потоки могли работать с кэшем во время отправки
         int err = send_all(client, block->data, block->size);
-        pthread_mutex_lock(&mutex);
+        pthread_mutex_lock(&entry->mutex);
         if (err < 0)
             break;
         last_sent = block;
     }
     int empty = entry->done && !entry->first;
     entry->readers--;
-    if (entry->failed && entry->readers == 0)
+    int remove = entry->failed && entry->readers == 0;
+    pthread_mutex_unlock(&entry->mutex);
+    if (remove)
         free_entry(entry);
-    pthread_mutex_unlock(&mutex);
 
     if (empty) {
         const char *reply = "HTTP/1.0 502 Bad Gateway\r\n\r\n";

@@ -9,6 +9,8 @@ import uuid
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
 PROXY = "http://127.0.0.1:80"
+MIB = 1024 * 1024
+CACHE_LIMIT = 100 * MIB
 requests_count = 0
 
 class Handler(BaseHTTPRequestHandler):
@@ -16,6 +18,20 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         global requests_count
         requests_count += 1
+
+        if "/large/" in self.path:
+            size_mib = int(self.path.split("/")[-2])
+            self.send_response(200)
+            self.send_header("Content-Length", str(size_mib * MIB))
+            self.end_headers()
+            block = b"x" * MIB
+            try:
+                for _ in range(size_mib):
+                    self.wfile.write(block)
+            except (BrokenPipeError, ConnectionResetError):
+                # Прокси может прервать загрузку при достижении лимита.
+                pass
+            return
 
         self.send_response(200)
         self.end_headers()
@@ -55,6 +71,25 @@ def request(url, method="GET", version="1.0"):
 
     body, status = result.stdout.rsplit("\n", 1)
     return int(status), body
+
+# Для больших ответов считаем полученные байты без хранения всего тела в Python.
+def large_request(url):
+    print("TEST URL:", url)
+
+    result = subprocess.run(
+        [
+            "curl", "-q", "-sS", "--http1.0", "--noproxy", "",
+            "--max-time", "60", "-x", PROXY,
+            "-o", "/dev/null", "-w", "%{http_code} %{size_download}", url
+        ],
+        capture_output=True,
+        text=True
+    )
+
+    status, received = map(int, result.stdout.split())
+    print(f"HTTP {status}, received {received / MIB:.2f} MiB, curl exit {result.returncode}")
+    return result.returncode, status, received
+
 
 class ProxyTests(unittest.TestCase):
 
@@ -191,6 +226,47 @@ class ProxyTests(unittest.TestCase):
         )
 
         self.assertEqual(status, 400)
+
+
+    # 8. Проверка вытеснения самой старой записи (FIFO).
+    def test_08_cache_eviction(self):
+        first = self.base_url + "/large/40/first"
+        second = self.base_url + "/large/40/second"
+        third = self.base_url + "/large/40/third"
+        expected = (0, 200, 40 * MIB)
+        before = requests_count
+
+        self.assertEqual(large_request(first), expected)
+        self.assertEqual(large_request(second), expected)
+        self.assertEqual(large_request(first), expected)
+        self.assertEqual(requests_count - before, 2)
+        print("80 MiB: both resources fit in the cache")
+
+        self.assertEqual(large_request(third), expected)
+        self.assertEqual(requests_count - before, 3)
+        self.assertEqual(large_request(second), expected)
+        self.assertEqual(large_request(third), expected)
+        self.assertEqual(requests_count - before, 3)
+        print("120 MiB requested: second and third are still cached")
+
+        self.assertEqual(large_request(first), expected)
+        self.assertEqual(requests_count - before, 4)
+        print("Oldest resource was evicted and fetched again")
+
+    # 9. Проверка ресурса больше лимита кэша.
+    def test_09_cache_limit(self):
+        url = self.base_url + "/large/101/oversized"
+        before = requests_count
+
+        for _ in range(2):
+            code, status, received = large_request(url)
+            self.assertEqual(status, 200)
+            self.assertEqual(code, 18)  # curl: тело короче Content-Length
+            self.assertGreater(received, 95 * MIB)
+            self.assertLess(received, CACHE_LIMIT)
+
+        self.assertEqual(requests_count - before, 2)
+        print("100 MiB limit enforced; incomplete response was not cached")
 
 
 if __name__ == "__main__":
