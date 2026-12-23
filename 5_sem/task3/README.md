@@ -30,17 +30,24 @@ swift run ProxyApp
 
 Запуск 500 клиентов одновременно с терминала
 ```
-for i in {1..500}; do
-    curl --http1.0 --noproxy "" -x http://127.0.0.1:80 \
-        -sS -o /dev/null \
-        http://releases.ubuntu.com/22.04/ubuntu-22.04.5-live-server-amd64.iso &
+URL="http://laotzu.ftp.acc.umu.se/debian-cd/current/amd64/iso-cd/debian-13.8.0-amd64-netinst.iso"
+
+curl --http1.0 --noproxy "" \
+    -x http://127.0.0.1:80 \
+    -f -o /dev/null "$URL" &
+
+sleep 1
+
+for i in {2..500}; do
+    curl --http1.0 --noproxy "" \
+        -x http://127.0.0.1:80 \
+        -fsS -o /dev/null \
+        -w "Client $i: HTTP %{http_code}, bytes: %{size_download}, speed: %{speed_download} B/s, time: %{time_total}s, exit: %{exitcode}\n" \
+        "$URL" &
 done
 wait
 ```
+```
+pkill -x curl
+```
 
-```
-curl --http1.0 --noproxy "" \
-    -x http://127.0.0.1:80 \
-    -o /dev/null \
-    http://releases.ubuntu.com/22.04/ubuntu-22.04.5-live-server-amd64.iso
-```
